@@ -77,7 +77,7 @@ bool exo_init(void)
 	g_mini_ready = 0;
 	g_mini_w = g_mini_h = 0;
 
-	g_tbuf = C2D_TextBufNew(512);
+	g_tbuf = C2D_TextBufNew(4096);
 	g_romfs = (romfsInit() == 0);
 	g_t0 = osGetTime();
 	g_t1 = g_t0;
@@ -166,6 +166,8 @@ void exo_render_eye(ExoEye eye, u32 clear_rgba)
 	C3D_RenderTarget *t = (eye == EXO_EYE_LEFT) ? g_left : g_right;
 	C2D_TargetClear(t, clear_rgba);
 	C2D_SceneBegin(t);
+	if (g_tbuf)
+		C2D_TextBufClear(g_tbuf);
 }
 
 void exo_render_end(void)
@@ -185,7 +187,10 @@ void exo_top_text(float x, float y, float scale, uint32_t rgba, const char *s)
 
 	if (!g_tbuf || !s || !s[0])
 		return;
-	C2D_TextBufClear(g_tbuf);
+	/* nao limpa o buf a cada string: o custo de Parse+Clear
+	   (~3 ms na tela inferior) some se o buf vive o quadro todo */
+	if (C2D_TextBufGetNumGlyphs(g_tbuf) > 3600)
+		C2D_TextBufClear(g_tbuf);
 	C2D_TextParse(&t, g_tbuf, s);
 	C2D_TextOptimize(&t);
 	C2D_DrawText(&t, C2D_WithColor | C2D_AlignCenter, x, y, 0.5f,
@@ -198,6 +203,8 @@ void exo_render_bottom(uint32_t clear_rgba)
 		return;
 	C2D_TargetClear(g_bot, clear_rgba);
 	C2D_SceneBegin(g_bot);
+	if (g_tbuf)
+		C2D_TextBufClear(g_tbuf);
 }
 
 void exo_bot_dot(int x, int y, uint32_t rgba)
@@ -219,6 +226,8 @@ void exo_bot_line(float x0, float y0, float x1, float y1, uint32_t rgba)
 
 void exo_text_begin(void)
 {
+	if (g_tbuf)
+		C2D_TextBufClear(g_tbuf);
 }
 
 void exo_text(float x, float y, float scale, uint32_t rgba, const char *s)
@@ -227,7 +236,8 @@ void exo_text(float x, float y, float scale, uint32_t rgba, const char *s)
 
 	if (!g_tbuf || !s || !s[0])
 		return;
-	C2D_TextBufClear(g_tbuf);
+	if (C2D_TextBufGetNumGlyphs(g_tbuf) > 3600)
+		C2D_TextBufClear(g_tbuf);
 	C2D_TextParse(&t, g_tbuf, s);
 	C2D_TextOptimize(&t);
 	C2D_DrawText(&t, C2D_WithColor, x, y, 0.55f, scale, scale, rgba);

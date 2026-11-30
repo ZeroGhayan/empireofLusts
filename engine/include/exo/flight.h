@@ -5,6 +5,7 @@
 #include "exo/input.h"
 #include "exo/tilemap.h"
 #include "exo/aero.h"
+#include "exo/maps.h"
 
 #define EXO_FLIGHT_CELL          32.0f
 #define EXO_FLIGHT_SLOPE_TAN     2.747f
@@ -52,6 +53,16 @@ typedef enum ExoFlightMode {
 	EXO_FLIGHT_HIGH
 } ExoFlightMode;
 
+/* maquina de estados da protagonista (substitui o "sempre planar") */
+typedef enum ExoMoveState {
+	EXO_MOVE_GROUND = 0, /* anda/corre no chao */
+	EXO_MOVE_AIR,        /* pulo / balistica */
+	EXO_MOVE_FLIGHT      /* voo livre (aviao); A liga/desliga */
+} ExoMoveState;
+
+#define EXO_MOVE_AIR_MIN     22.0f  /* altura minima acima do chao pra entrar em FLIGHT */
+#define EXO_MOVE_LAND_VY     18.0f  /* vy maxima (pra baixo, -vy) pra pouso "pregado" */
+
 typedef enum ExoPilot {
 	EXO_PILOT_SHIRAMMY = 0,
 	EXO_PILOT_REXXI
@@ -73,7 +84,9 @@ typedef enum ExoCourse {
 	EXO_COURSE_SS4,
 	EXO_COURSE_DP1,
 	EXO_COURSE_SNO,
-	EXO_COURSE_TEST
+	EXO_COURSE_TEST,
+	EXO_COURSE_RACE,
+	EXO_COURSE_RELIEF
 } ExoCourse;
 
 #define EXO_TEST_COLS           6
@@ -163,6 +176,14 @@ typedef struct ExoFlight {
 	int   aero_on;
 	int   aero_active;
 	ExoAeroState aero;
+	ExoMoveState move;
+	int   sliding;
+	ExoSurf surf;
+	int   chk_n, chk_i, laps_need;
+	int   chk_cx[EXO_CHK_MAX];
+	int   chk_cz[EXO_CHK_MAX];
+	float spawn_x, spawn_z, spawn_yaw;
+	int   spawn_set;
 	/* cache de trigonometria da camera: calculado 1x por quadro em
 	   exo_flight_cam_update(), usado por cada vertice projetado. */
 	float cam_cy, cam_sy;     /* cos/sin(cam_yaw) */
@@ -206,5 +227,7 @@ void  exo_flight_apply_ref(const ExoFlight *f, float *sx, float *sy);
 /* recalcula o cache de seno/cosseno da camera; chamar depois de mexer em
    cam_yaw/pitch/bank/slope_roll e antes de projetar (o tick ja chama). */
 void  exo_flight_cam_update(ExoFlight *f);
+
+const char *exo_move_name(ExoMoveState s);
 
 #endif

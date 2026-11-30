@@ -199,10 +199,7 @@ void exo_flight_cell_hy(const ExoFlight *f, int cx, int cz, float hy[4])
 	    cx >= (int)f->map.w || cz >= (int)f->map.h)
 		return;
 	if (f->course != EXO_COURSE_TEST) {
-		hy[0] = (float)exo_tilemap_cell_h(&f->map, cx, cz);
-		hy[1] = hy[0];
-		hy[2] = hy[0];
-		hy[3] = hy[0];
+		exo_tilemap_cell_corners(&f->map, cx, cz, hy);
 		return;
 	}
 	sp = test_spec_id(test_id(f, cx, cz));
@@ -564,10 +561,12 @@ static void apply_heights(ExoFlight *f)
 
 	if (f->course == EXO_COURSE_TEST) {
 		apply_test_heights(m);
+		exo_tilemap_rebuild_vh(m);
 		return;
 	}
 	if (f->course == EXO_COURSE_SNO) {
 		sno_heights(m);
+		exo_tilemap_rebuild_vh(m);
 		return;
 	}
 	/* SS4: chao 0, agua sem piso. Paredes/bumpers sao caixas. */
@@ -582,6 +581,7 @@ static void apply_heights(ExoFlight *f)
 					m->height[z * (int)m->w + x] = 0;
 			}
 		}
+		exo_tilemap_rebuild_vh(m);
 		return;
 	}
 	for (z = 0; z < (int)m->h; ++z) {
@@ -602,6 +602,17 @@ static void apply_heights(ExoFlight *f)
 			m->height[z * (int)m->w + x] = h;
 		}
 	}
+	exo_tilemap_rebuild_vh(m);
+}
+
+const char *exo_move_name(ExoMoveState st)
+{
+	switch (st) {
+	case EXO_MOVE_GROUND: return "GROUND";
+	case EXO_MOVE_AIR:    return "AIR";
+	case EXO_MOVE_FLIGHT: return "FLIGHT";
+	default:              return "?";
+	}
 }
 
 void exo_flight_reset_run(ExoFlight *f)
@@ -618,7 +629,11 @@ void exo_flight_reset_run(ExoFlight *f)
 	f->bounce_cd = 0.0f;
 	f->done_t = 0.0f;
 	f->input_lock = 0;
-	if (f->course == EXO_COURSE_TEST) {
+	if (f->spawn_set) {
+		f->x = f->spawn_x;
+		f->z = f->spawn_z;
+		f->yaw = f->spawn_yaw;
+	} else if (f->course == EXO_COURSE_TEST) {
 		/* sul da faixa de teste (x~86 z~50), olhando norte (-Z) */
 		f->x = 86.5f * EXO_FLIGHT_CELL;
 		f->z = 50.5f * EXO_FLIGHT_CELL;
@@ -644,8 +659,17 @@ void exo_flight_reset_run(ExoFlight *f)
 	f->cam_yaw = f->yaw;
 	f->slope_roll = 0.0f;
 	f->mode = EXO_FLIGHT_LOW;
+	f->move = EXO_MOVE_GROUND;
 	f->flying = 0;
 	f->grounded = 1;
+	f->sliding = 0;
+	f->aero_active = 0;
+	f->chk_i = 0;
+	if ((f->course == EXO_COURSE_RACE || f->course == EXO_COURSE_RELIEF) &&
+	    f->chk_n > 0) {
+		f->goal_cx = f->chk_cx[0];
+		f->goal_cz = f->chk_cz[0];
+	}
 	f->charge = 0.0f;
 	f->charge_armed = 0;
 	f->spd_prev = 0.0f;
@@ -660,8 +684,10 @@ void exo_flight_reset_run(ExoFlight *f)
 
 static void finish_course_setup(ExoFlight *f)
 {
-	f->goal_cx = -1;
-	f->goal_cz = -1;
+	if (f->course != EXO_COURSE_RACE && f->course != EXO_COURSE_RELIEF) {
+		f->goal_cx = -1;
+		f->goal_cz = -1;
+	}
 	if (f->course == EXO_COURSE_SS4)
 		setup_ss4_goals(f);
 	else if (f->course == EXO_COURSE_DP1)
@@ -674,6 +700,9 @@ static void finish_course_setup(ExoFlight *f)
 		f->tree_n = 0;
 		f->goal_cx = -1;
 		f->goal_cz = -1;
+	} else if (f->course == EXO_COURSE_RACE || f->course == EXO_COURSE_RELIEF) {
+		/* spawn/checkpoints ja vieram de apply_map_info() */
+		f->tree_n = 0;
 	} else {
 		place_demo_trees(f);
 		/* DEMO virou o plano de teste do voo livre (menu: Y). O destino
@@ -685,11 +714,48 @@ static void finish_course_setup(ExoFlight *f)
 	exo_flight_reset_run(f);
 }
 
+static void apply_map_info(ExoFlight *f, const ExoMapInfo *info)
+{
+	int i;
+	f->spawn_set = 1;
+	f->spawn_x = info->spawn_x;
+	f->spawn_z = info->spawn_z;
+	f->spawn_yaw = info->spawn_yaw;
+	f->chk_n = info->chk_n;
+	f->laps_need = info->laps_need;
+	f->chk_i = 0;
+	for (i = 0; i < info->chk_n && i < EXO_CHK_MAX; ++i) {
+		f->chk_cx[i] = info->chk_cx[i];
+		f->chk_cz[i] = info->chk_cz[i];
+	}
+	if (info->chk_n > 0) {
+		f->goal_cx = info->chk_cx[0];
+		f->goal_cz = info->chk_cz[0];
+	}
+}
+
 int exo_flight_load_map(ExoFlight *f, ExoCourse course, const void *etm, uint32_t size)
 {
 	f->course = course;
 	f->tree_n = 0;
 	f->fake_n = 0;
+	f->spawn_set = 0;
+	f->chk_n = 0;
+	f->laps_need = 0;
+	if (course == EXO_COURSE_RACE) {
+		ExoMapInfo info;
+		exo_map_build_race(&f->map, &info);
+		apply_map_info(f, &info);
+		finish_course_setup(f);
+		return 1;
+	}
+	if (course == EXO_COURSE_RELIEF) {
+		ExoMapInfo info;
+		exo_map_build_relief(&f->map, &info);
+		apply_map_info(f, &info);
+		finish_course_setup(f);
+		return 1;
+	}
 	if ((course == EXO_COURSE_TEST || course == EXO_COURSE_SNO) &&
 	    etm && size &&
 	    exo_tilemap_load(&f->map, etm, size)) {
@@ -842,6 +908,7 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 	float coast = s->coast;
 	ExoTerrain here0;
 	int hold_a = in && (in->held & EXO_BTN_A);
+	int tap_a = in && (in->down & EXO_BTN_A);
 	int hold_y = in && (in->held & EXO_BTN_Y);
 	int tap_b = in && (in->down & EXO_BTN_B);
 	int tap_zr = in && (in->down & EXO_BTN_ZR);
@@ -878,6 +945,7 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 		sx = 0.0f;
 		sy = 0.0f;
 		hold_a = 0;
+		tap_a = 0;
 		hold_y = 0;
 		tap_b = 0;
 		tap_zr = 0;
@@ -917,15 +985,41 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 		f->charge_armed = 0;
 	stable = f->charge_armed && f->charge > 0.0f;
 
-	if (f->mode == EXO_FLIGHT_LOW && f->speed >= EXO_FLIGHT_HYST_ENTER)
-		f->mode = EXO_FLIGHT_HIGH;
-	else if (f->mode == EXO_FLIGHT_HIGH && f->speed <= EXO_FLIGHT_HYST_LEAVE)
+	/* A no ar liga/desliga o voo (nao e mais "bater asas"). Y bate
+	   asas no FLIGHT. B no chao e pulo. */
+	if (tap_a && !f->submerged) {
+		if (f->move == EXO_MOVE_FLIGHT) {
+			f->move = EXO_MOVE_AIR;
+			f->aero_active = 0;
+			f->flying = 0;
+			f->grounded = 0;
+		} else if (f->move == EXO_MOVE_AIR) {
+			float gh = ground_h(f, f->x, f->z);
+			int high_enough = (gh < (float)EXO_HEIGHT_VOID / 2.0f) ||
+			                  (f->y - gh >= EXO_MOVE_AIR_MIN);
+			if (high_enough) {
+				const ExoAeroProfile *ap = exo_aero_profile((int)f->pilot);
+				float g0 = atan2f(f->vy, f->speed > 1.0f ? f->speed : 1.0f);
+				float v0 = f->speed;
+				if (v0 < ap->v_min)
+					v0 = ap->v_min;
+				exo_aero_enter(&f->aero, ap, v0, g0, f->yaw);
+				f->move = EXO_MOVE_FLIGHT;
+				f->aero_active = 1;
+				f->flying = 1;
+				f->grounded = 0;
+				f->speed = v0;
+			}
+		}
+	}
+	if (f->move == EXO_MOVE_GROUND)
 		f->mode = EXO_FLIGHT_LOW;
-
-	f->flying = (f->mode == EXO_FLIGHT_HIGH && !f->grounded);
+	else
+		f->mode = EXO_FLIGHT_HIGH;
+	f->flying = (f->move == EXO_MOVE_FLIGHT);
 	strafe = (hold_r ? 1.0f : 0.0f) - (hold_l ? 1.0f : 0.0f);
 	/* LOW: L/R (e C-Stick) giram a camara. Stick X continua lateral. */
-	if (f->mode == EXO_FLIGHT_LOW) {
+	if (f->move == EXO_MOVE_GROUND) {
 		float cam_turn = strafe;
 		if (in && fabsf(in->cstick_x) > 0.08f)
 			cam_turn = in->cstick_x;
@@ -936,8 +1030,8 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 		f->aero_active = 0;
 
 	if (f->flying && f->aero_on) {
-		/* VOO LIVRE (aviao): planar por padrao, A bate asas, B freia,
-		   stick = pitch/roll, L/R = leme. Ver engine/src/aero.c. */
+		/* VOO LIVRE (aviao): planar por padrao, Y bate asas, B freia,
+		   stick = pitch/roll, L/R = leme, A sai para AIR. */
 		const ExoAeroProfile *ap = exo_aero_profile((int)f->pilot);
 		ExoAeroInput ai;
 		ExoAeroOut ao;
@@ -954,7 +1048,7 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 		ai.pitch = (fabsf(sy) > 0.08f) ? sy : 0.0f;
 		ai.roll = (fabsf(sx) > 0.08f) ? sx : 0.0f;
 		ai.rudder = strafe;
-		ai.flap = hold_a;
+		ai.flap = hold_y;
 		ai.brake = in && (in->held & EXO_BTN_B);
 		exo_aero_step(&f->aero, ap, &ai, dt, &ao);
 
@@ -982,8 +1076,28 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 		f->wish_x = fwd_x;
 		f->wish_z = fwd_z;
 		f->vy = ao.vy;
-		tap_b = 0; /* no ar B e freio, nao "pulo duplo" */
-	} else if (f->mode == EXO_FLIGHT_HIGH || f->flying) {
+		tap_b = 0; /* no voo B e freio, nao pulo */
+	} else if (f->move == EXO_MOVE_AIR) {
+		/* balistica: guarda a velocidade horizontal, cai com gravidade */
+		fwd_x = sinf(f->yaw);
+		fwd_z = cosf(f->yaw);
+		if (fabsf(sx) > 0.08f)
+			f->yaw += sx * turn_low * 0.5f * dt;
+		f->speed -= coast * 0.25f * dt;
+		if (f->speed < 0.0f)
+			f->speed = 0.0f;
+		f->cruise = f->speed;
+		step = f->speed * dt;
+		if (step > EXO_FLIGHT_CELL * 0.45f)
+			step = EXO_FLIGHT_CELL * 0.45f;
+		nx = f->x + sinf(f->yaw) * step;
+		nz = f->z + cosf(f->yaw) * step;
+		f->wish_x = sinf(f->yaw);
+		f->wish_z = cosf(f->yaw);
+		f->body_roll += (0.0f - f->body_roll) * clampf(dt * 3.0f, 0.0f, 1.0f);
+		tap_b = 0;
+	} else if (f->move == EXO_MOVE_FLIGHT) {
+		/* arcade antigo (aero_on desligado no menu) */
 		fwd_x = sinf(f->yaw);
 		fwd_z = cosf(f->yaw);
 		rgt_x =  cosf(f->yaw);
@@ -1175,16 +1289,11 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 		}
 	}
 
-	if (tap_b && !f->submerged) {
-		if (f->mode == EXO_FLIGHT_HIGH) {
-			f->vy = s->jump * 1.25f;
-			f->grounded = 0;
-			f->flying = 1;
-		} else if (f->grounded) {
-			f->vy = s->jump;
-			f->grounded = 0;
-			f->flying = 0;
-		}
+	if (tap_b && !f->submerged && f->move == EXO_MOVE_GROUND && f->grounded) {
+		f->vy = s->jump;
+		f->grounded = 0;
+		f->flying = 0;
+		f->move = EXO_MOVE_AIR;
 	}
 
 	/* TEST: [0,1] e id 6 = EXO_TILE_SPRING do demo. Nao usar
@@ -1195,15 +1304,17 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 			? EXO_FLIGHT_SPRING_TEST : EXO_FLIGHT_SPRING_VY;
 		f->grounded = 0;
 		f->spring_cd = 0.40f;
-		f->flying = 1;
-		if (f->mode != EXO_FLIGHT_HIGH && f->speed > EXO_FLIGHT_HYST_LEAVE)
-			f->mode = EXO_FLIGHT_HIGH;
+		f->flying = 0;
+		f->aero_active = 0;
+		f->move = EXO_MOVE_AIR;
 	} else if (f->course != EXO_COURSE_TEST && f->spring_cd <= 0.0f &&
 	           exo_tilemap_spring(&f->map, f->cell_x, f->cell_z)) {
 		f->vy = EXO_FLIGHT_SPRING_VY;
 		f->grounded = 0;
 		f->spring_cd = 0.40f;
-		f->flying = 1;
+		f->flying = 0;
+		f->aero_active = 0;
+		f->move = EXO_MOVE_AIR;
 	}
 
 	if (here == EXO_TER_TRAP) {
@@ -1217,6 +1328,8 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 			f->grounded = 1;
 			f->flying = 0;
 			f->mode = EXO_FLIGHT_LOW;
+			f->move = EXO_MOVE_GROUND;
+			f->aero_active = 0;
 		}
 	}
 
@@ -1281,6 +1394,8 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 			f->submerged = 0;
 			f->water_t = 0.0f;
 			f->flying = 0;
+			f->move = EXO_MOVE_GROUND;
+			f->aero_active = 0;
 		} else {
 			f->submerged = 0;
 			if (f->course != EXO_COURSE_SS4 || !wet)
@@ -1314,47 +1429,66 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 				if (f->vy < 0.0f)
 					f->vy = 0.0f;
 				f->grounded = 1;
-				if (f->mode != EXO_FLIGHT_HIGH)
-					f->flying = 0;
+				f->flying = 0;
+				f->aero_active = 0;
+				f->move = EXO_MOVE_GROUND;
 				{
-					float hx = ground_h(f, f->x + 8.0f, f->z) -
-					           ground_h(f, f->x - 8.0f, f->z);
-					float hz = ground_h(f, f->x, f->z + 8.0f) -
-					           ground_h(f, f->x, f->z - 8.0f);
-					float want_p;
-					int on_wall = (here == EXO_TER_WALL);
-					if (hx > 80.0f || hx < -80.0f) hx = 0.0f;
-					if (hz > 80.0f || hz < -80.0f) hz = 0.0f;
-					if (on_wall) {
-						hx = 0.0f;
-						hz = 0.0f;
+					ExoSurf surf;
+					float want_p, want_r, rgt_x, rgt_z;
+					int have = exo_tilemap_sample_surf(&f->map, f->x, f->z, &surf);
+					if (have)
+						f->surf = surf;
+					else
+						memset(&surf, 0, sizeof(surf));
+					/* parede de inclinacao: nao "gruda", escorrega pra baixo */
+					if (surf.valid && surf.wall) {
+						float hx = -surf.nx, hz = -surf.nz;
+						float hm = sqrtf(hx * hx + hz * hz);
+						if (hm > 1e-4f) {
+							hx /= hm; hz /= hm;
+							f->x += hx * 24.0f * dt;
+							f->z += hz * 24.0f * dt;
+						}
+						f->sliding = 1;
+					} else if (surf.valid && surf.slide && here != EXO_TER_ICE) {
+						float hx = -surf.nx, hz = -surf.nz;
+						float hm = sqrtf(hx * hx + hz * hz);
+						float acc;
+						if (hm > 1e-4f) {
+							hx /= hm; hz /= hm;
+							acc = EXO_FLIGHT_GRAV * clampf(surf.tan_slope / 2.0f, 0.0f, 1.2f);
+							f->speed += acc * dt;
+							if (f->speed > vmax)
+								f->speed = vmax;
+							f->x += hx * acc * dt;
+							f->z += hz * acc * dt;
+							f->wish_x = hx;
+							f->wish_z = hz;
+						}
+						f->sliding = 1;
+					} else {
+						f->sliding = 0;
 					}
-					if (!on_wall && here != EXO_TER_ICE &&
-					    (f->course == EXO_COURSE_SNO ||
-					     f->course == EXO_COURSE_DP1 ||
-					     f->course == EXO_COURSE_TEST)) {
-						f->x -= hx * EXO_FLIGHT_GRAV * 0.045f * dt;
-						f->z -= hz * EXO_FLIGHT_GRAV * 0.045f * dt;
-					}
-					want_p = atanf((hx * sinf(f->yaw) +
-					                hz * cosf(f->yaw)) / 16.0f);
-					want_p = clampf(want_p, -EXO_FLIGHT_PITCH_MAX,
-					                EXO_FLIGHT_PITCH_MAX);
-					f->pitch += (want_p - f->pitch) *
-					            clampf(dt * 8.0f, 0.0f, 1.0f);
-					f->body_pitch += (want_p - f->body_pitch) *
-					                 clampf(dt * 8.0f, 0.0f, 1.0f);
-					{
-						float rgt_x =  cosf(f->yaw);
-						float rgt_z = -sinf(f->yaw);
-						float want_r = atanf((hx * rgt_x + hz * rgt_z) / 16.0f);
+					want_p = 0.0f;
+					want_r = 0.0f;
+					if (surf.valid && !surf.wall) {
+						want_p = atanf((-surf.nx * sinf(f->yaw) +
+						                -surf.nz * cosf(f->yaw)));
+						want_p = clampf(want_p, -EXO_FLIGHT_PITCH_MAX,
+						                EXO_FLIGHT_PITCH_MAX);
+						rgt_x =  cosf(f->yaw);
+						rgt_z = -sinf(f->yaw);
+						want_r = atanf((-surf.nx * rgt_x - surf.nz * rgt_z));
 						want_r = clampf(want_r, -0.70f, 0.70f);
-						f->slope_roll += (want_r - f->slope_roll) *
-						                 clampf(dt * 8.0f, 0.0f, 1.0f);
 					}
+					f->pitch += (want_p - f->pitch) * clampf(dt * 8.0f, 0.0f, 1.0f);
+					f->body_pitch += (want_p - f->body_pitch) * clampf(dt * 8.0f, 0.0f, 1.0f);
+					f->slope_roll += (want_r - f->slope_roll) * clampf(dt * 8.0f, 0.0f, 1.0f);
 				}
 			} else {
 				f->grounded = 0;
+				if (f->move == EXO_MOVE_GROUND)
+					f->move = EXO_MOVE_AIR;
 				f->slope_roll += (0.0f - f->slope_roll) * clampf(dt * 4.0f, 0.0f, 1.0f);
 				if (f->y > EXO_FLIGHT_Y_MAX) {
 					f->y = EXO_FLIGHT_Y_MAX;
@@ -1365,7 +1499,17 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 		}
 	}
 
-	f->flying = (f->mode == EXO_FLIGHT_HIGH && !f->grounded && !f->submerged);
+	if (f->submerged) {
+		f->flying = 0;
+		f->aero_active = 0;
+		if (f->move == EXO_MOVE_FLIGHT)
+			f->move = EXO_MOVE_AIR;
+	} else if (f->grounded) {
+		f->flying = 0;
+		f->aero_active = 0;
+		f->move = EXO_MOVE_GROUND;
+	}
+	f->flying = (f->move == EXO_MOVE_FLIGHT);
 
 	{
 		float want_bank = 0.0f;
@@ -1380,7 +1524,7 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 	f->focal = EXO_FLIGHT_FOCAL;
 	{
 		float pin, eye, dist;
-		if (f->mode == EXO_FLIGHT_HIGH || f->flying) {
+		if (f->move != EXO_MOVE_GROUND) {
 			pin = EXO_FLIGHT_PIN_FLY;
 			eye = 24.0f;
 			dist = 48.0f;
@@ -1404,6 +1548,41 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 		f->cam_z = f->z - cosf(cy) * f->cam_dist;
 	}
 	exo_flight_cam_update(f);
+	/* corrida: checkpoints em ordem, volta quando fecha o anel */
+	if (f->run == EXO_RUN_GO && f->course == EXO_COURSE_RACE &&
+	    f->chk_n > 0) {
+		int n = f->chk_n;
+		int i = f->chk_i % n;
+		int dx = f->cell_x - f->chk_cx[i];
+		int dz = f->cell_z - f->chk_cz[i];
+		if (dx < 0) dx = -dx;
+		if (dz < 0) dz = -dz;
+		if (dx <= 2 && dz <= 2) {
+			f->chk_i++;
+			if (f->chk_i % n == 0) {
+				f->laps++;
+				if (f->laps_need > 0 && f->laps >= f->laps_need) {
+					f->run = EXO_RUN_DONE;
+					if (f->best_t <= 0.0f || f->run_t < f->best_t)
+						f->best_t = f->run_t;
+				}
+			}
+			f->goal_cx = f->chk_cx[f->chk_i % n];
+			f->goal_cz = f->chk_cz[f->chk_i % n];
+		}
+	} else if (f->run == EXO_RUN_GO && f->course == EXO_COURSE_RELIEF &&
+	           f->chk_n > 0 && f->grounded) {
+		int dx = f->cell_x - f->chk_cx[0];
+		int dz = f->cell_z - f->chk_cz[0];
+		if (dx < 0) dx = -dx;
+		if (dz < 0) dz = -dz;
+		if (dx <= 3 && dz <= 3) {
+			f->run = EXO_RUN_DONE;
+			if (f->best_t <= 0.0f || f->run_t < f->best_t)
+				f->best_t = f->run_t;
+		}
+	}
+
 	f->spd_delta = f->speed - f->spd_prev;
 	f->spd_prev = f->speed;
 
@@ -1455,7 +1634,9 @@ void exo_flight_tick(ExoFlight *f, const ExoInput *in, float dt)
 					spawn_ss4_pad(f);
 				}
 			}
-		} else if (f->grounded && f->y < 1.5f &&
+		} else if (f->course != EXO_COURSE_RACE &&
+		           f->course != EXO_COURSE_RELIEF &&
+		           f->grounded && f->y < 1.5f &&
 		           f->cell_x == f->goal_cx && f->cell_z == f->goal_cz) {
 			f->run = EXO_RUN_DONE;
 			if (f->best_t <= 0.0f || f->run_t < f->best_t)
