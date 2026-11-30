@@ -115,9 +115,9 @@ Essa cópia tinha cerca de 1.844 linhas não commitadas em relação ao GitHub
 6. **Perfilador de quadro** com HUD na tela de baixo e CSV no SD (seção 6).
 7. **Velocidade do New 3DS:** `osSetSpeedupEnable(true)`, que deixa a CPU a
    804 MHz com cache L2.
-8. **Menu:** Y abre o DEMO (VOO LIVRE), o único mapa atual onde dá para voar
-   sem cair no vazio. O destino do DEMO foi para um canto, para treinar ir e
-   voltar.
+8. **Menu (até 26/11):** Y abria o DEMO (VOO LIVRE). Em 30/11 o menu passou
+   a ter cursor (CIMA/BAIXO + A) com TEST, DEMO, RACE e RELIEF. Ver
+   `docs/estado-movimento.md` e a seção 7.
 
 Teste no Azahar (Xvfb), comparando antes e depois:
 - A tela de baixo voltou a aparecer inteira.
@@ -180,13 +180,17 @@ hardware. O caminho crítico é o item 3, o mapa aéreo com chunks.
 
 1. Copie `platforms/3ds/eol.3dsx` para o SD em `sdmc:/3ds/eol.3dsx` (por
    FTPD ou Transfer3DS). Abra pelo Homebrew Launcher.
-2. No menu, A abre o TEST e Y abre o VOO LIVRE (DEMO, plano aberto).
-3. Para decolar: segure o stick para frente e Y (carga) até aparecer HIGH,
-   então aperte B. No ar:
-   - A bate as asas; segurar repete.
-   - Stick para trás sobe e para frente mergulha.
-   - Stick para os lados inclina e curva, e L/R são o leme.
-   - B segurado é o freio.
+2. No menu, CIMA/BAIXO escolhe o curso e A (ou Y) entra. As opções são
+   TEST, DEMO (plano aberto), RACE (corrida, 3 voltas) e RELIEF
+   (montanhas e rampas). START no menu sai do jogo.
+3. A piloto começa no chão (GROUND). Controles atuais:
+   - No chão: stick anda/corre, B pula (vai para AIR).
+   - No ar (AIR): é um pulo/queda balística. A liga o voo (FLIGHT) se a
+     altura sobre o solo for pelo menos 22 u, ou se estiver no vazio.
+     A de novo sai do voo e volta para AIR (queda).
+   - No voo (FLIGHT): Y bate as asas (segurar repete), B é o freio,
+     stick para trás sobe e para frente mergulha, L/R são o leme.
+     A sai do voo. Ao cruzar o plano do chão, pousa em GROUND.
 4. Para o perfil, use ZL (New 3DS) ou pausa > PERFIL. Ele alterna entre OFF,
    HUD e HUD + CSV.
    - **CSV:** grava em `sdmc:/3ds/eol/prof_000.csv`, com o número seguinte
@@ -196,7 +200,8 @@ hardware. O caminho crítico é o item 3, o mapa aéreo com chunks.
      `gpu_proc_ms, gpu_draw_ms`, os contadores
      (`tiles, culled, floor_verts, floor_batches, render_r, slider_pct`),
      `flush_ms` e `tag`.
-   - **Tag:** 5 letras: curso D/S/4/N/T, piloto S/R, modo A (avião), H ou L,
+   - **Tag:** 5 letras: curso D/S/4/N/T/R/L (Demo, SS4, DP1, SNO, Test,
+     Race, Relief), piloto S/R, estado F (FLIGHT), A (AIR) ou G (GROUND),
      neblina F/f e New/Old N/o.
    - **CPU real** = `frame_ms - wait_ms`. Se `wait_ms` for quase 0 e
      `frame_ms` passar de 16,6, o jogo está abaixo de 60 fps.
@@ -206,3 +211,48 @@ hardware. O caminho crítico é o item 3, o mapa aéreo com chunks.
    repita com a neblina desligada. Depois me mande os arquivos
    `prof_*.csv`. No Old 3DS o 3D não liga; o roteiro fica só com o
    slider fechado.
+
+## 7. Mecânicas de dezembro de 2026 (capítulo 1)
+
+Trabalho de 30/11/2026, na branch `mecanicas-cap1` (a PR #1 `revisao-voo`
+já tinha sido mesclada em `main` pelo Pedro). O objetivo do mês é deixar as
+mecânicas do primeiro capítulo jogáveis: andar no chão, pular, voar e
+voltar, em superfícies que não são mais só planas.
+
+**O que entrou neste lote:**
+
+1. **Máquina de estados GROUND → AIR → FLIGHT**, no lugar do sempre-planar
+   com A batendo asas. Detalhes e constantes em
+   `docs/estado-movimento.md`.
+2. **Malha de relevo:** altura por vértice `((w+1)×(h+1))`, patch bilinear,
+   normal da superfície, limiares de caminhada / escorrega / parede.
+   Colisão: snap ao chão, escorrega na rampa íngreme, não gruda em parede
+   de inclinação. Ver `docs/terreno.md`.
+3. **Dois mapas de teste gerados em código** (sem tiles de terceiros),
+   selecionáveis no menu:
+   - **RACE:** oval 96×96, 8 checkpoints, 3 voltas, cronômetro, uma lomba
+     no quarto nordeste. Spawn na linha sul, anti-horário.
+   - **RELIEF:** 128×128 com duas montanhas, rampa andável (tan ≈ 0,38),
+     rampa de escorrega (tan ≈ 1,2), planalto de pouso em (100,100),
+     penhasco em x=110 e mola no pé da rampa andável.
+4. **Cache do texto da tela de baixo:** o `C2D_TextBuf` deixa de ser
+   limpo a cada `exo_text()` (era da ordem de 3 ms). Agora o buf é
+   limpo uma vez por tela e as strings do quadro acumulam nele
+   (capacidade 4096 glifos).
+5. **Piso dos cursos novos (e do DEMO)** usa `exo_flight_cell_hy`, então
+   as rampas e montanhas aparecem curvas na tela, não como degraus
+   planos.
+
+**Ainda não feito (fica para as próximas sessões):**
+
+- Afinar os perfis de voo no New 3DS (item 1 da seção 4).
+- Mapa aéreo com chunks e streaming (item 3 da seção 4). Este lote não
+  começou o streaming.
+- Transições voo ↔ exploração e 3D ↔ 2D, que o Pedro vai explicar.
+- Zonas de pouso formalizadas (item 5): hoje o pouso é "cruzou o plano
+  do chão". Ainda não há toque-e-arremete por velocidade/ângulo.
+- Teste longo de FPS no hardware com os mapas novos (RACE 96×96 e
+  RELIEF 128×128 podem ficar mais pesados que o TEST).
+
+Os alvos de FPS da seção 5 continuam: 30 com 3D, 60 sem 3D; 3D no voo
+só no New 3DS.
