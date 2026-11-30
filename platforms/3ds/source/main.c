@@ -38,7 +38,8 @@ static const u32 TILE_COL[] = {
 	RGB32( 90,  86,  70),
 	RGB32(150,  48, 190),
 	RGB32(220,  36,  36),
-	RGB32( 80, 160,  90)
+	RGB32( 80, 160,  90),
+	RGB32(200, 180, 120)
 };
 
 static ExoFlight g_flight;
@@ -174,6 +175,8 @@ static void start_course(ExoCourse c)
 		load_etm_file("romfs:/flight/dp1/map.etm", EXO_COURSE_DP1);
 	else if (c == EXO_COURSE_SNO)
 		load_etm_file("romfs:/flight/sno/map.etm", EXO_COURSE_SNO);
+	else if (c == EXO_COURSE_RACE || c == EXO_COURSE_RELIEF || c == EXO_COURSE_DEMO)
+		exo_flight_load_map(&g_flight, c, NULL, 0);
 	else
 		exo_flight_load_map(&g_flight, EXO_COURSE_DEMO, NULL, 0);
 	load_tileset(c);
@@ -524,7 +527,7 @@ static int emit_tile(ExoFlight *f, float ox, int tx, int tz,
 			hy[2] = corner_h(f, tx + 1, tz + 1);
 			hy[3] = corner_h(f, tx, tz + 1);
 		} else {
-			hy[0] = hy[1] = hy[2] = hy[3] = 0.0f;
+			exo_flight_cell_hy(f, tx, tz, hy);
 		}
 
 		/* caixas de parede DP1 (antes passe 2; agora no mesmo laco de
@@ -674,11 +677,16 @@ static void draw_goal_mark(const ExoFlight *f, float ox)
 		return;
 	wx = (float)f->goal_cx * EXO_FLIGHT_CELL;
 	wz = (float)f->goal_cz * EXO_FLIGHT_CELL;
-	for (i = 0; i < 4; ++i) {
-		if (!exo_flight_project3(f, wx + oxc[i] * EXO_FLIGHT_CELL, 0.4f,
-		                       wz + ozc[i] * EXO_FLIGHT_CELL, ox,
-		                       &qx[i], &qy[i]))
-			ok = 0;
+	{
+		float hy[4];
+		exo_flight_cell_hy(f, f->goal_cx, f->goal_cz, hy);
+		for (i = 0; i < 4; ++i) {
+			if (!exo_flight_project3(f, wx + oxc[i] * EXO_FLIGHT_CELL,
+			                       hy[i] + 1.2f,
+			                       wz + ozc[i] * EXO_FLIGHT_CELL, ox,
+			                       &qx[i], &qy[i]))
+				ok = 0;
+		}
 	}
 	if (ok && quad_sane(qx, qy, 4, f->horizon))
 		draw_poly(qx, qy, 4, COL_PURPLE);
@@ -834,8 +842,8 @@ static void draw_trees(const ExoFlight *f)
 
 static int pilot_frame(const ExoFlight *f)
 {
-	if (f->y > 2.5f || f->submerged) return 3;
-	if (f->mode == EXO_FLIGHT_HIGH) return 2;
+	if (f->move == EXO_MOVE_FLIGHT || f->submerged) return 3;
+	if (f->move == EXO_MOVE_AIR) return 3;
 	if (f->speed > 2.5f) return 1;
 	return 0;
 }
@@ -904,8 +912,7 @@ static void draw_top_overlay(const ExoFlight *f)
 {
 	char line[32];
 
-	exo_top_text(200.0f, 8.0f, 0.45f, COL_TEXT,
-	             f->mode == EXO_FLIGHT_HIGH ? "HIGH" : "LOW");
+	exo_top_text(200.0f, 8.0f, 0.45f, COL_TEXT, exo_move_name(f->move));
 	snprintf(line, sizeof(line), "FPS %.0f", (double)g_fps);
 	exo_top_text(360.0f, 8.0f, 0.42f, COL_ACCENT, line);
 	snprintf(line, sizeof(line), "H %.1f", (double)f->y);
@@ -919,6 +926,10 @@ static void draw_top_overlay(const ExoFlight *f)
 	else if (f->course == EXO_COURSE_SNO)
 		snprintf(line, sizeof(line), "LAP %d/3", f->laps);
 	else if (f->course == EXO_COURSE_TEST)
+		snprintf(line, sizeof(line), "Y %.0f", (double)f->y);
+	else if (f->course == EXO_COURSE_RACE)
+		snprintf(line, sizeof(line), "LAP %d/%d", f->laps, f->laps_need);
+	else if (f->course == EXO_COURSE_RELIEF)
 		snprintf(line, sizeof(line), "Y %.0f", (double)f->y);
 	else
 		snprintf(line, sizeof(line), "T %.2f", (double)f->run_t);
@@ -991,19 +1002,30 @@ static void apply_tune(ExoFlight *f, const ExoInput *in)
 		exo_flight_reset_run(f);
 }
 
+static const char *const MENU_NAME[4] = {
+	"TEST   fisica / camera",
+	"DEMO   plano aberto",
+	"RACE   corrida (3 voltas)",
+	"RELIEF montanhas e rampas"
+};
+static const ExoCourse MENU_COURSE[4] = {
+	EXO_COURSE_TEST, EXO_COURSE_DEMO, EXO_COURSE_RACE, EXO_COURSE_RELIEF
+};
+
 static void draw_menu(void)
 {
+	int i;
 	exo_render_bottom(COL_BOT);
 	exo_text_begin();
 	exo_text(8.0f, 8.0f, 0.32f, COL_ACCENT, "EMPIRE OF LUSTS");
 	exo_text(8.0f, 24.0f, 0.28f, COL_TEXT, "SELECT COURSE");
-	exo_text(8.0f, 48.0f, 0.28f, COL_ACCENT, "  TEST  FISICA / CAMERA");
-	exo_text(8.0f, 72.0f, 0.26f, COL_DIM, "RAMPAS U  EXP  GELO");
-	exo_text(8.0f, 86.0f, 0.26f, COL_DIM, "AGUA  DUPLA  MOLA");
-	exo_text(8.0f, 110.0f, 0.28f, COL_TEXT, "A START (TEST)");
-	exo_text(8.0f, 96.0f + 40.0f, 0.28f, COL_PAD, "Y VOO LIVRE (plano aberto)");
-	exo_text(8.0f, 154.0f, 0.28f, COL_DIM, "START  QUIT");
-	exo_text(8.0f, 172.0f, 0.24f, COL_DIM, "SELECT RESET  B PULO  ZL PERFIL");
+	for (i = 0; i < 4; ++i)
+		exo_text(8.0f, 48.0f + 18.0f * (float)i, 0.28f,
+		         (g_pick == i) ? COL_ACCENT : COL_TEXT, MENU_NAME[i]);
+	exo_text(8.0f, 130.0f, 0.26f, COL_DIM, "CIMA/BAIXO  A START");
+	exo_text(8.0f, 146.0f, 0.24f, COL_DIM, "CHAO: B PULO   AR: A VOO ON/OFF");
+	exo_text(8.0f, 162.0f, 0.24f, COL_DIM, "NO VOO: Y ASAS  B FREIO  L/R LEME");
+	exo_text(8.0f, 186.0f, 0.24f, COL_DIM, "START  SAIR   ZL PERFIL   X PILOTO");
 }
 
 static void draw_pause(void)
@@ -1114,6 +1136,9 @@ static void draw_flight_diag(const ExoFlight *f)
 	           == EXO_TER_ICE) {
 		land = "ICE";
 		land_c = COL_PAD;
+	} else if (f->sliding) {
+		land = "SLIDE";
+		land_c = COL_RED;
 	} else if (f->grounded) {
 		land = "LAND";
 		land_c = COL_SLIDE;
@@ -1366,8 +1391,7 @@ static void draw_hud(const ExoFlight *f)
 	exo_render_bottom(COL_BOT);
 	exo_text_begin();
 	exo_text(8.0f, 4.0f, 0.32f, COL_ACCENT, "EMPIRE OF LUSTS");
-	snprintf(line, sizeof(line), "%s %s", s->name,
-	         f->mode == EXO_FLIGHT_HIGH ? "HIGH" : "LOW");
+	snprintf(line, sizeof(line), "%s %s", s->name, exo_move_name(f->move));
 	exo_text(8.0f, 16.0f, 0.28f, COL_TEXT, line);
 	if (f->pilot == EXO_PILOT_REXXI)
 		snprintf(line, sizeof(line), "SPD %4.2f %s", (double)hud, s->hud_unit);
@@ -1401,6 +1425,14 @@ static void draw_hud(const ExoFlight *f)
 		snprintf(line, sizeof(line), "LAP %d/3 T %.2f", f->laps, (double)f->run_t);
 	else if (f->course == EXO_COURSE_TEST)
 		snprintf(line, sizeof(line), "TEST T %.2f H %.1f", (double)f->run_t, (double)f->y);
+	else if (f->course == EXO_COURSE_RACE)
+		snprintf(line, sizeof(line), "LAP %d/%d CK %d/%d T %.2f",
+		         f->laps, f->laps_need,
+		         (f->chk_n > 0) ? (f->chk_i % f->chk_n) : 0,
+		         f->chk_n, (double)f->run_t);
+	else if (f->course == EXO_COURSE_RELIEF)
+		snprintf(line, sizeof(line), "RELIEF T %.2f H %.1f %s",
+		         (double)f->run_t, (double)f->y, f->sliding ? "SLIDE" : "");
 	else
 		snprintf(line, sizeof(line), "T %.2f BEST %.2f", (double)f->run_t, (double)f->best_t);
 	exo_text(8.0f, 98.0f, 0.28f, COL_ACCENT, line);
@@ -1416,12 +1448,14 @@ static void draw_hud(const ExoFlight *f)
 	draw_pad_graph(f);
 
 	if (g_prof_mode == 0) {
-		if (f->aero_active)
+		if (f->move == EXO_MOVE_FLIGHT)
 			exo_text(110.0f, 108.0f, 0.26f, COL_DIM,
-			         f->aero.stalling ? "ESTOL: NARIZ DESCE  A ASAS" : "A ASAS  B FREIO  L/R LEME");
+			         f->aero.stalling ? "ESTOL: NARIZ DESCE  A SAI" : "Y ASAS  B FREIO  A SAI DO VOO");
+		else if (f->move == EXO_MOVE_AIR)
+			exo_text(110.0f, 108.0f, 0.26f, COL_DIM, "A ENTRA EM VOO  (altura min.)");
 		else
 			exo_text(110.0f, 108.0f, 0.26f, COL_DIM,
-			         f->mode == EXO_FLIGHT_HIGH ? "Y SPEED A BRAKE B TOFF" : "PAD LOOK Y SPEED");
+			         f->sliding ? "ESCORREGA  B PULO" : "B PULO  A no AR = VOO");
 		exo_text(110.0f, 120.0f, 0.26f, COL_DIM, "ZR CAM  SELECT RESET  ZL PERFIL");
 	} else {
 		draw_prof_panel();
@@ -1450,12 +1484,13 @@ static void draw_world(ExoEye eye)
 static void prof_tag_frame(const ExoInput *in)
 {
 	char tag[16];
-	static const char cn[] = "DS4NT";
+	static const char cn[] = "DS4NTRL"; /* Demo SS4 DP1 SNO Test Race Relief */
 	int c = (int)g_flight.course;
 	snprintf(tag, sizeof(tag), "%c%c%c%c%c",
-	         (c >= 0 && c < 5) ? cn[c] : '?',
+	         (c >= 0 && c < 7) ? cn[c] : '?',
 	         g_flight.pilot == EXO_PILOT_REXXI ? 'R' : 'S',
-	         g_flight.aero_active ? 'A' : (g_flight.mode == EXO_FLIGHT_HIGH ? 'H' : 'L'),
+	         g_flight.move == EXO_MOVE_FLIGHT ? 'F' :
+	             (g_flight.move == EXO_MOVE_AIR ? 'A' : 'G'),
 	         g_fog_on ? 'F' : 'f',
 	         (in && in->new_3ds) ? 'N' : 'o');
 	exo_prof_tag(tag);
@@ -1491,13 +1526,14 @@ int main(void)
 		if (g_menu) {
 			if (exo_down(EXO_BTN_START))
 				break;
-			if (exo_down(EXO_BTN_A)) {
-				start_course(EXO_COURSE_TEST);
-				g_menu = 0;
-			} else if (exo_down(EXO_BTN_Y)) {
-				/* plano aberto 128x128 com destino marcado: o unico mapa
-				   atual onde da para voar sem cair no vazio */
-				start_course(EXO_COURSE_DEMO);
+			if (exo_down(EXO_BTN_UP))
+				g_pick = (g_pick + 3) % 4;
+			if (exo_down(EXO_BTN_DOWN))
+				g_pick = (g_pick + 1) % 4;
+			if (exo_down(EXO_BTN_A) || exo_down(EXO_BTN_Y)) {
+				if (g_pick < 0 || g_pick > 3)
+					g_pick = 0;
+				start_course(MENU_COURSE[g_pick]);
 				g_menu = 0;
 			}
 		} else {
