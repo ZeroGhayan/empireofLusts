@@ -1,5 +1,6 @@
 #include "exo/tilemap.h"
 #include <string.h>
+#include <math.h>
 
 static uint16_t guess_cols(uint16_t count)
 {
@@ -92,30 +93,169 @@ int exo_tilemap_walkable(const ExoTilemap *m, int x, int y)
 	return exo_tilemap_cell_h(m, x, y) > (EXO_HEIGHT_VOID / 2);
 }
 
-float exo_tilemap_sample_h(const ExoTilemap *m, float wx, float wz)
+int16_t exo_tilemap_vertex_h(const ExoTilemap *m, int vx, int vz)
+{
+	int w1;
+	if (!m || vx < 0 || vz < 0 || vx > (int)m->w || vz > (int)m->h)
+		return EXO_HEIGHT_VOID;
+	w1 = (int)m->w + 1;
+	return m->vheight[vz * w1 + vx];
+}
+
+void exo_tilemap_set_vh(ExoTilemap *m, int vx, int vz, int16_t h)
+{
+	int w1;
+	if (!m || vx < 0 || vz < 0 || vx > (int)m->w || vz > (int)m->h)
+		return;
+	w1 = (int)m->w + 1;
+	m->vheight[vz * w1 + vx] = h;
+	m->has_vh = 1;
+}
+
+/*
+ * Reconstroi a malha de vertices a partir da altura por celula: cada
+ * vertice e a media dos pisos andaveis que o compartilham. Assim a
+ * superficie fica continua (rampas e montanhas) e a colisao usa os
+ * mesmos cantos que o desenho.
+ */
+void exo_tilemap_rebuild_vh(ExoTilemap *m)
+{
+	int vx, vz, w, h, w1;
+
+	if (!m)
+		return;
+	w = (int)m->w;
+	h = (int)m->h;
+	w1 = w + 1;
+	for (vz = 0; vz <= h; ++vz) {
+		for (vx = 0; vx <= w; ++vx) {
+			long sum = 0;
+			int n = 0, dx, dz;
+			for (dz = -1; dz <= 0; ++dz) {
+				for (dx = -1; dx <= 0; ++dx) {
+					int cx = vx + dx, cz = vz + dz;
+					int16_t hh;
+					if (!exo_tilemap_walkable(m, cx, cz))
+						continue;
+					hh = exo_tilemap_cell_h(m, cx, cz);
+					if (hh <= EXO_HEIGHT_VOID / 2)
+						continue;
+					sum += hh;
+					n++;
+				}
+			}
+			m->vheight[vz * w1 + vx] = (n > 0)
+				? (int16_t)(sum / n) : EXO_HEIGHT_VOID;
+		}
+	}
+	m->has_vh = 1;
+}
+
+void exo_tilemap_cell_corners(const ExoTilemap *m, int cx, int cz, float hy[4])
+{
+	if (!hy)
+		return;
+	hy[0] = hy[1] = hy[2] = hy[3] = 0.0f;
+	if (!m)
+		return;
+	if (!m->has_vh) {
+		int16_t h = exo_tilemap_cell_h(m, cx, cz);
+		float hf = (h <= EXO_HEIGHT_VOID / 2) ? 0.0f : (float)h;
+		hy[0] = hy[1] = hy[2] = hy[3] = hf;
+		return;
+	}
+	hy[0] = (float)exo_tilemap_vertex_h(m, cx,     cz);
+	hy[1] = (float)exo_tilemap_vertex_h(m, cx + 1, cz);
+	hy[2] = (float)exo_tilemap_vertex_h(m, cx + 1, cz + 1);
+	hy[3] = (float)exo_tilemap_vertex_h(m, cx,     cz + 1);
+	if (hy[0] < (float)EXO_HEIGHT_VOID / 2) hy[0] = 0.0f;
+	if (hy[1] < (float)EXO_HEIGHT_VOID / 2) hy[1] = 0.0f;
+	if (hy[2] < (float)EXO_HEIGHT_VOID / 2) hy[2] = 0.0f;
+	if (hy[3] < (float)EXO_HEIGHT_VOID / 2) hy[3] = 0.0f;
+}
+
+int exo_tilemap_sample_surf(const ExoTilemap *m, float wx, float wz, ExoSurf *out)
 {
 	float gx, gz, fx, fz;
 	int x0, z0;
-	float h00, h10, h01, h11;
+	float h00, h10, h01, h11, h, dhdx, dhdz, nx, ny, nz, inv, tan_s;
+	const float cell = 32.0f;
+	const float void_h = (float)EXO_HEIGHT_VOID;
 
-	gx = wx / 32.0f;
-	gz = wz / 32.0f;
+	if (out)
+		memset(out, 0, sizeof(*out));
+	if (!m)
+		return 0;
+	gx = wx / cell;
+	gz = wz / cell;
 	x0 = (int)gx;
 	z0 = (int)gz;
 	if (gx < 0.0f) x0 = (int)gx - 1;
 	if (gz < 0.0f) z0 = (int)gz - 1;
 	fx = gx - (float)x0;
 	fz = gz - (float)z0;
+	if (fx < 0.0f) fx = 0.0f;
+	if (fx > 1.0f) fx = 1.0f;
+	if (fz < 0.0f) fz = 0.0f;
+	if (fz > 1.0f) fz = 1.0f;
+
 	if (!exo_tilemap_walkable(m, x0, z0))
+		return 0;
+
+	if (m->has_vh) {
+		h00 = (float)exo_tilemap_vertex_h(m, x0,     z0);
+		h10 = (float)exo_tilemap_vertex_h(m, x0 + 1, z0);
+		h01 = (float)exo_tilemap_vertex_h(m, x0,     z0 + 1);
+		h11 = (float)exo_tilemap_vertex_h(m, x0 + 1, z0 + 1);
+		if (h00 < void_h / 2) h00 = (float)exo_tilemap_cell_h(m, x0, z0);
+		if (h10 < void_h / 2) h10 = h00;
+		if (h01 < void_h / 2) h01 = h00;
+		if (h11 < void_h / 2) h11 = h00;
+	} else {
+		h00 = (float)exo_tilemap_cell_h(m, x0, z0);
+		h10 = exo_tilemap_walkable(m, x0 + 1, z0)
+			? (float)exo_tilemap_cell_h(m, x0 + 1, z0) : h00;
+		h01 = exo_tilemap_walkable(m, x0, z0 + 1)
+			? (float)exo_tilemap_cell_h(m, x0, z0 + 1) : h00;
+		h11 = exo_tilemap_walkable(m, x0 + 1, z0 + 1)
+			? (float)exo_tilemap_cell_h(m, x0 + 1, z0 + 1) : h00;
+	}
+
+	h = h00 * (1.0f - fx) * (1.0f - fz) +
+	    h10 * fx * (1.0f - fz) +
+	    h01 * (1.0f - fx) * fz +
+	    h11 * fx * fz;
+	/* derivadas do patch bilinear, em unidades de mundo */
+	dhdx = ((h10 - h00) * (1.0f - fz) + (h11 - h01) * fz) / cell;
+	dhdz = ((h01 - h00) * (1.0f - fx) + (h11 - h10) * fx) / cell;
+	nx = -dhdx;
+	ny = 1.0f;
+	nz = -dhdz;
+	inv = sqrtf(nx * nx + ny * ny + nz * nz);
+	if (inv < 1e-6f)
+		inv = 1.0f;
+	nx /= inv; ny /= inv; nz /= inv;
+	tan_s = (ny > 1e-4f) ? sqrtf(nx * nx + nz * nz) / ny : 99.0f;
+
+	if (out) {
+		out->h = h;
+		out->nx = nx;
+		out->ny = ny;
+		out->nz = nz;
+		out->tan_slope = tan_s;
+		out->valid = 1;
+		out->wall = (tan_s >= EXO_SURF_WALL_TAN);
+		out->slide = (!out->wall && tan_s >= EXO_SURF_WALK_TAN);
+	}
+	return 1;
+}
+
+float exo_tilemap_sample_h(const ExoTilemap *m, float wx, float wz)
+{
+	ExoSurf s;
+	if (!exo_tilemap_sample_surf(m, wx, wz, &s))
 		return (float)EXO_HEIGHT_VOID;
-	h00 = (float)exo_tilemap_cell_h(m, x0, z0);
-	h10 = exo_tilemap_walkable(m, x0 + 1, z0) ? (float)exo_tilemap_cell_h(m, x0 + 1, z0) : h00;
-	h01 = exo_tilemap_walkable(m, x0, z0 + 1) ? (float)exo_tilemap_cell_h(m, x0, z0 + 1) : h00;
-	h11 = exo_tilemap_walkable(m, x0 + 1, z0 + 1) ? (float)exo_tilemap_cell_h(m, x0 + 1, z0 + 1) : h00;
-	return h00 * (1.0f - fx) * (1.0f - fz) +
-	       h10 * fx * (1.0f - fz) +
-	       h01 * (1.0f - fx) * fz +
-	       h11 * fx * fz;
+	return s.h;
 }
 
 bool exo_tilemap_solid(const ExoTilemap *m, int x, int y)
@@ -208,6 +348,7 @@ void exo_tilemap_demo(ExoTilemap *m)
 	}
 	exo_tilemap_place_springs(m);
 	exo_tilemap_place_pad(m);
+	exo_tilemap_rebuild_vh(m);
 }
 
 bool exo_tilemap_load(ExoTilemap *m, const void *data, uint32_t size)
@@ -256,5 +397,6 @@ bool exo_tilemap_load(ExoTilemap *m, const void *data, uint32_t size)
 		}
 	}
 	m->loaded = true;
+	exo_tilemap_rebuild_vh(m);
 	return true;
 }
